@@ -193,46 +193,30 @@ end
 # Add `B` (sparse) into `C` at row/col offset (ro, co), scaled by `s`.
 # Used only at setup.
 function _add_block!(C::SparseMatrixCSC, B::SparseMatrixCSC, ro::Int, co::Int, s::Float64)
-    rows = rowvals(C)
-    vals = nonzeros(C)
-    Brows = rowvals(B)
-    Bvals = nonzeros(B)
-    for j in 1:size(B, 2)
-        cj = j + co
-        lo, hi = C.colptr[cj], C.colptr[cj+1] - 1
-        for k in nzrange(B, j)
-            r = Brows[k] + ro
-            idx = _searchrow(rows, lo, hi, r)
-            idx == 0 && error("internal: (row $r, col $cj) missing from C's pattern")
-            vals[idx] += s * Bvals[k]
-        end
-    end
+    idx, val = _index_block(C, B, ro, co)
+    _scatter_add!(C.nzval, idx, val, s)
     return C
 end
 
 # Linear indices into C.nzval for each stored entry of B placed at (ro, co),
 # together with B's values in the same order.
 function _index_block(C::SparseMatrixCSC, B::SparseMatrixCSC, ro::Int, co::Int)
-    rows = rowvals(C)
-    Brows = rowvals(B)
-    Bvals = nonzeros(B)
-    nb = nnz(B)
-    idx = Vector{Int}(undef, nb)
-    val = Vector{Float64}(undef, nb)
-    t = 0
-    for j in 1:size(B, 2)
+    idx = _find_block!(zeros(Int, nnz(B)), C.colptr, rowvals(C), B.colptr, rowvals(B), ro, co)
+    bad = findfirst(==(0), idx)
+    bad === nothing || error("internal: row $(rowvals(B)[bad] + ro) of a block is missing from C's pattern")
+    return idx, Vector{Float64}(nonzeros(B))
+end
+
+# On the matrices' own arrays: 0 marks an entry of B that C's pattern lacks.
+function _find_block!(idx, Cptr, Crow, Bptr, Brow, ro, co)
+    for j in 1:length(Bptr)-1
         cj = j + co
-        lo, hi = C.colptr[cj], C.colptr[cj+1] - 1
-        for k in nzrange(B, j)
-            r = Brows[k] + ro
-            i = _searchrow(rows, lo, hi, r)
-            i == 0 && error("internal: (row $r, col $cj) missing from C's pattern")
-            t += 1
-            idx[t] = i
-            val[t] = Bvals[k]
+        lo, hi = Cptr[cj], Cptr[cj+1] - 1
+        for k in Bptr[j]:Bptr[j+1]-1
+            idx[k] = _searchrow(Crow, lo, hi, Brow[k] + ro)
         end
     end
-    return idx, val
+    return idx
 end
 
 # Binary search for row `r` in the sorted slice rows[lo:hi]; 0 if absent.
@@ -327,17 +311,19 @@ untouched so the cached symbolic factor stays valid.
 function update_mme!(ws::MMEWorkspace, λ::AbstractVector{Float64})
     length(λ) == length(ws.effects) ||
         throw(DimensionMismatch("expected $(length(ws.effects)) ratios, got $(length(λ))"))
-    nzv = nonzeros(ws.C)
-    copyto!(nzv, ws.base_nzval)
-    @inbounds for i in eachindex(ws.effects)
-        λi = λ[i]
-        idx = ws.kidx[i]
-        val = ws.kval[i]
-        @simd for t in eachindex(idx)
-            nzv[idx[t]] += λi * val[t]
-        end
+    copyto!(ws.C.nzval, ws.base_nzval)
+    for i in eachindex(ws.effects)
+        _scatter_add!(ws.C.nzval, ws.kidx[i], ws.kval[i], λ[i])
     end
     return ws
+end
+
+# nzv[idx] += s * val
+function _scatter_add!(nzv, idx, val, s)
+    @inbounds @simd for t in eachindex(idx)
+        nzv[idx[t]] += s * val[t]
+    end
+    return nzv
 end
 
 """

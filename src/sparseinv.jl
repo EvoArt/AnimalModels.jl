@@ -78,9 +78,11 @@ Selected inverse from an existing LDLᵀ factor. `F` must be an LDLᵀ factor
 is written for unit-triangular `L` with a separate `D`.
 """
 function selected_inverse(F::CHOLMOD.Factor{Float64,Int})
-    unsafe_load(pointer(F)).is_ll == 0 ||
+    LD = try
+        sparse(F.LD)              # only an LDLᵀ factor has this part
+    catch
         throw(ArgumentError("selected_inverse needs an LDLᵀ factor; use ldlt, not cholesky"))
-    LD = sparse(F.LD)
+    end
     perm = collect(F.p)
     Zp = _takahashi(LD)
     # Map back to the original ordering: Zp holds (C[perm,perm])⁻¹ entries, so
@@ -118,6 +120,18 @@ function _takahashi(LD::SparseMatrixCSC{Float64,Int})
             t += 1
         end
     end
+
+    zval = _takahashi_sweep!(zval, colptr, rowv, LD.colptr, Lrow, Lval)
+    Z = SparseMatrixCSC(n, n, colptr, rowv, zval)
+    # Symmetrize into full storage: the sweep produced the lower triangle.
+    return Z + transpose(tril(Z, -1))
+end
+
+# The sweep itself, on the arrays of the result (zval, colptr, rowv) and of the
+# packed factor (Lptr, Lrow, Lval).
+function _takahashi_sweep!(zval, colptr, rowv, Lptr, Lrow, Lval)
+    n = length(colptr) - 1
+    nnzZ = length(rowv)
 
     # SCATTER THE SOURCE COLUMN, DON'T RE-SUM IT PER TARGET.
     #
@@ -172,7 +186,7 @@ function _takahashi(LD::SparseMatrixCSC{Float64,Int})
 
     @inbounds for j in n:-1:1
         jlo, jhi = colptr[j], colptr[j+1] - 1
-        klo, khi = LD.colptr[j], LD.colptr[j+1] - 1
+        klo, khi = Lptr[j], Lptr[j+1] - 1
         dj = Lval[klo]           # diagonal of the packed factor = D[j]
 
         for t in jlo:jhi
@@ -208,7 +222,7 @@ function _takahashi(LD::SparseMatrixCSC{Float64,Int})
                     # kr < i, so Z[kr, i] = Z[i, kr] is owned by column kr.
                     # `rowpos` gives that slot in O(1); the binary search this
                     # replaces was ~50% of total runtime in a ProfileToLLM
-                    # table (`_zget` plus its inlined ==/getindex/>>>/<= ops),
+                    # table (the lookup plus its inlined ==/getindex/>>>/<= ops),
                     # because roughly half of all inner operations take this
                     # branch and each search averaged ~8 steps.
                     sl = rowpos[kr]
@@ -234,10 +248,7 @@ function _takahashi(LD::SparseMatrixCSC{Float64,Int})
         end
         zval[jlo] = s
     end
-
-    Z = SparseMatrixCSC(n, n, colptr, rowv, zval)
-    # Symmetrize into full storage: the sweep produced the lower triangle.
-    return Z + transpose(tril(Z, -1))
+    return zval
 end
 
 """
@@ -251,14 +262,15 @@ containment argument in this file's header.
 """
 function trace_product(s::SelectedInverse, B::SparseMatrixCSC, offset::Int)
     Z = s.Z
-    Brow = rowvals(B)
-    Bval = nonzeros(B)
+    return _trace_sparse(B.colptr, rowvals(B), nonzeros(B), Z.colptr, rowvals(Z), nonzeros(Z), offset)
+end
+
+function _trace_sparse(Bptr, Brow, Bval, Zptr, Zrow, Zval, offset)
     acc = 0.0
-    @inbounds for jb in 1:size(B, 2)
+    @inbounds for jb in 1:length(Bptr)-1
         cj = jb + offset
-        for k in nzrange(B, jb)
-            ib = Brow[k]
-            acc += Bval[k] * _spget(Z, ib + offset, cj)
+        for k in Bptr[jb]:Bptr[jb+1]-1
+            acc += Bval[k] * _spget(Zptr, Zrow, Zval, Brow[k] + offset, cj)
         end
     end
     return acc
@@ -270,33 +282,26 @@ end
 # a genomic effect, since G⁻¹ is dense and therefore so is that block of L.
 function trace_product(s::SelectedInverse, B::Matrix{Float64}, offset::Int)
     Z = s.Z
+    return _trace_dense(B, Z.colptr, rowvals(Z), nonzeros(Z), offset)
+end
+
+function _trace_dense(B, Zptr, Zrow, Zval, offset)
     qb = size(B, 1)
     acc = 0.0
     @inbounds for j in 1:qb, i in 1:qb
         b = B[i, j]
         b == 0.0 && continue
-        acc += b * _spget(Z, i + offset, j + offset)
+        acc += b * _spget(Zptr, Zrow, Zval, i + offset, j + offset)
     end
     return acc
 end
 
-@inline function _spget(Z::SparseMatrixCSC{Float64,Int}, i::Int, j::Int)
-    rows = rowvals(Z)
-    vals = nonzeros(Z)
-    lo, hi = Z.colptr[j], Z.colptr[j+1] - 1
-    @inbounds while lo <= hi
-        mid = (lo + hi) >>> 1
-        rv = rows[mid]
-        if rv == i
-            return vals[mid]
-        elseif rv < i
-            lo = mid + 1
-        else
-            hi = mid - 1
-        end
-    end
-    return 0.0
+# Entry (i, j) of a sparse matrix given by its arrays; 0.0 outside its pattern.
+@inline function _spget(colptr, rows, vals, i, j)
+    k = _searchrow(rows, colptr[j], colptr[j+1] - 1, i)
+    return k == 0 ? 0.0 : vals[k]
 end
+_spget(Z::SparseMatrixCSC, i, j) = _spget(Z.colptr, rowvals(Z), nonzeros(Z), i, j)
 
 # --- stochastic fallback ---------------------------------------------------
 
